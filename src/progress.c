@@ -1432,6 +1432,13 @@ struct modern_progress {
   size_t buffer_size;
   char *buffer;
   double last_screen_update;
+
+  /* Recent download-speed sample used by the modern display. */
+  double speed_sample_time;
+  wgint speed_sample_bytes;
+  double speed;
+  bool speed_valid;
+  double last_data_time;
 };
 
 static void modern_create_image (struct modern_progress *);
@@ -1449,7 +1456,17 @@ modern_create_image (struct modern_progress *mp)
   int bar_width;
   int filled;
   int i;
-  char suffix[64];
+  char suffix[128];
+  char downloaded_text[16];
+  char total_text[16];
+  char speed_text[32];
+  char eta_text[16];
+  static const char *short_units[] =
+    { "B/s", "KB/s", "MB/s", "GB/s", "TB/s" };
+  static const char *short_units_bits[] =
+    { "b/s", "Kb/s", "Mb/s", "Gb/s", "Tb/s" };
+  int speed_units = 0;
+  double displayed_speed = 0;
   char *p;
   size_t used;
   size_t remaining;
@@ -1472,8 +1489,48 @@ modern_create_image (struct modern_progress *mp)
   snprintf (mp->buffer + used, remaining, " %3d%% [", percent);
   used += strlen (mp->buffer + used);
 
-  snprintf (suffix, sizeof (suffix), "] %lld/%lld",
-            (long long) size, (long long) mp->total_length);
+  snprintf (downloaded_text, sizeof (downloaded_text), "%s",
+            human_readable (size, 1000, 2));
+  if (mp->total_length > 0)
+    snprintf (total_text, sizeof (total_text), "%s",
+              human_readable (mp->total_length, 1000, 2));
+  else
+    strcpy (total_text, "?");
+
+  if (mp->speed_valid)
+    {
+      wgint speed_bytes = mp->speed >= (double) WGINT_MAX
+        ? WGINT_MAX : (wgint) mp->speed;
+      displayed_speed = calc_rate (speed_bytes, 1.0, &speed_units);
+      snprintf (speed_text, sizeof (speed_text), "%.*f%s",
+                displayed_speed >= 99.95 ? 0 :
+                displayed_speed >= 9.995 ? 1 : 2,
+                displayed_speed,
+                opt.report_bps ? short_units_bits[speed_units]
+                               : short_units[speed_units]);
+    }
+  else
+    snprintf (speed_text, sizeof (speed_text), "--.-%s",
+              opt.report_bps ? "Kb/s" : "KB/s");
+
+  if (mp->total_length > 0 && mp->downloaded > 0 && mp->dltime > 1.0
+      && size < mp->total_length)
+    {
+      double average_speed = (double) mp->downloaded / mp->dltime;
+      double eta = (double) (mp->total_length - size) / average_speed;
+      if (eta < INT_MAX - 1)
+        snprintf (eta_text, sizeof (eta_text), "%s",
+                  eta_to_human_short ((int) (eta + 0.5), false));
+      else
+        strcpy (eta_text, "--");
+    }
+  else if (mp->total_length > 0 && size >= mp->total_length)
+    strcpy (eta_text, "0s");
+  else
+    strcpy (eta_text, "--");
+
+  snprintf (suffix, sizeof (suffix), "] %s/%s  %s  ETA %s",
+            downloaded_text, total_text, speed_text, eta_text);
 
   prefix_cols = filename_cols + count_cols (mp->buffer + filename_bytes);
   bar_width = mp->width - prefix_cols - count_cols (suffix);
@@ -1571,6 +1628,40 @@ modern_update (void *progress, wgint count, double dltime)
   if (mp->total_length > 0
       && mp->downloaded + mp->initial_length > mp->total_length)
     mp->total_length = mp->initial_length + mp->downloaded;
+
+  if (count > 0)
+    {
+      double sample_time;
+
+      /* Discard stale samples after a long pause. */
+      if (dltime - mp->last_data_time >= STALL_START_TIME)
+        {
+          mp->speed = 0;
+          mp->speed_valid = false;
+          mp->speed_sample_time = dltime;
+          mp->speed_sample_bytes = mp->downloaded;
+        }
+      else
+        {
+          sample_time = dltime - mp->speed_sample_time;
+          if (sample_time >= DLSPEED_SAMPLE_MIN)
+            {
+              wgint sample_bytes = mp->downloaded - mp->speed_sample_bytes;
+              if (sample_bytes > 0)
+                {
+                  double sample_speed = (double) sample_bytes / sample_time;
+                  if (mp->speed_valid)
+                    mp->speed = 0.65 * mp->speed + 0.35 * sample_speed;
+                  else
+                    mp->speed = sample_speed;
+                  mp->speed_valid = true;
+                }
+              mp->speed_sample_time = dltime;
+              mp->speed_sample_bytes = mp->downloaded;
+            }
+        }
+      mp->last_data_time = dltime;
+    }
 }
 
 static void
@@ -1596,6 +1687,14 @@ modern_draw (void *progress)
           force_screen_update = true;
         }
       received_sigwinch = 0;
+    }
+
+  if (mp->dltime - mp->last_data_time >= STALL_START_TIME)
+    {
+      mp->speed = 0;
+      mp->speed_valid = false;
+      mp->speed_sample_time = mp->dltime;
+      mp->speed_sample_bytes = mp->downloaded;
     }
 
   if (mp->dltime - mp->last_screen_update < REFRESH_INTERVAL
