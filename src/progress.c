@@ -68,9 +68,23 @@ static void bar_draw (void *);
 static void bar_finish (void *, double);
 static void bar_set_params (const char *);
 
+/* Modern Progress Backend */
+
+static void *modern_create (const char *, wgint, wgint);
+static void modern_update (void *, wgint, double);
+static void modern_draw (void *);
+static void modern_finish (void *, double);
+static void modern_set_params (const char *);
+
+static bool modern_use_ascii;
+
+
+/* Progress implementation table. */
 static struct progress_implementation implementations[] = {
   { "dot", 0, dot_create, dot_update, dot_draw, dot_finish, dot_set_params },
-  { "bar", 1, bar_create, bar_update, bar_draw, bar_finish, bar_set_params }
+  { "bar", 1, bar_create, bar_update, bar_draw, bar_finish, bar_set_params },
+  { "modern", 1, modern_create, modern_update, modern_draw, modern_finish,
+    modern_set_params }
 };
 static struct progress_implementation *current_impl;
 static int current_impl_locked;
@@ -96,7 +110,7 @@ valid_progress_implementation_p (const char *name)
 {
   size_t i;
   struct progress_implementation *pi = implementations;
-  char *colon = strchr (name, ':');
+  const char *colon = strchr (name, ':');
   size_t namelen = colon ? (size_t) (colon - name) : strlen (name);
 
   for (i = 0; i < countof (implementations); i++, pi++)
@@ -587,6 +601,16 @@ static volatile sig_atomic_t received_sigwinch;
    This allows ETA to change approximately once per second.  */
 #define ETA_REFRESH_INTERVAL 0.99
 
+struct progress_history {
+    int pos;
+
+    double times[DLSPEED_HISTORY_SIZE];
+    wgint bytes[DLSPEED_HISTORY_SIZE];
+
+    double total_time;
+    wgint total_bytes;
+};
+
 struct bar_progress {
   char *f_download;             /* Filename of the downloaded file */
   wgint initial_length;         /* how many bytes have been downloaded
@@ -615,17 +639,7 @@ struct bar_progress {
   /* The following variables (kept in a struct for namespace reasons)
      keep track of recent download speeds.  See bar_update() for
      details.  */
-  struct bar_progress_hist {
-    int pos;
-    double times[DLSPEED_HISTORY_SIZE];
-    wgint bytes[DLSPEED_HISTORY_SIZE];
-
-    /* The sum of times and bytes respectively, maintained for
-       efficiency. */
-    double total_time;
-    wgint total_bytes;
-  } hist;
-
+  struct progress_history hist;
   double recent_start;          /* timestamp of beginning of current
                                    position. */
   wgint recent_bytes;           /* bytes downloaded so far. */
@@ -856,7 +870,7 @@ bar_finish (void *progress, double dltime)
 static void
 update_speed_ring (struct bar_progress *bp, wgint howmuch, double dltime)
 {
-  struct bar_progress_hist *hist = &bp->hist;
+  struct progress_history *hist = &bp->hist;
   double recent_age = dltime - bp->recent_start;
 
   /* Update the download count. */
@@ -1047,7 +1061,7 @@ create_image (struct bar_progress *bp, double dl_total_time, bool done)
   char *p = bp->buffer;
   wgint size = bp->initial_length + bp->count;
 
-  struct bar_progress_hist *hist = &bp->hist;
+  struct progress_history *hist = &bp->hist;
   int orig_filename_cols = count_cols (bp->f_download);
 
   int padding;
@@ -1402,6 +1416,343 @@ bar_set_params (const char *params)
          set_progress_implementation here, which is slightly kludgy.
          It would be nicer if we provided that function a return value
          indicating a failure of some sort.  */
+      set_progress_implementation (FALLBACK_PROGRESS_IMPLEMENTATION);
+      return;
+    }
+}
+
+struct modern_progress {
+  char *filename;
+  wgint initial_length;
+  wgint total_length;
+  wgint downloaded;
+  bool use_ascii;
+  double dltime;
+  int width;
+  size_t buffer_size;
+  char *buffer;
+  double last_screen_update;
+
+  /* Recent download-speed sample used by the modern display. */
+  double speed_sample_time;
+  wgint speed_sample_bytes;
+  double speed;
+  bool speed_valid;
+  double last_data_time;
+};
+
+static void modern_create_image (struct modern_progress *);
+static void modern_display_image (const char *);
+
+static void
+modern_create_image (struct modern_progress *mp)
+{
+  wgint size = mp->initial_length + mp->downloaded;
+  int percent = 0;
+  int filename_cols;
+  int filename_bytes;
+  int prefix_cols;
+  int max_filename_cols = mp->width / 4;
+  int bar_width;
+  int filled;
+  int i;
+  char suffix[128];
+  char downloaded_text[16];
+  char total_text[16];
+  char speed_text[32];
+  char eta_text[16];
+  static const char *short_units[] =
+    { "B/s", "KB/s", "MB/s", "GB/s", "TB/s" };
+  static const char *short_units_bits[] =
+    { "b/s", "Kb/s", "Mb/s", "Gb/s", "Tb/s" };
+  int speed_units = 0;
+  double displayed_speed = 0;
+  char *p;
+  size_t used;
+  size_t remaining;
+
+  if (mp->total_length > 0)
+    {
+      percent = (int) (100.0 * (double) size / (double) mp->total_length);
+      if (percent > 100)
+        percent = 100;
+    }
+
+  /* Keep the filename from consuming the entire terminal line. */
+  filename_bytes = cols_to_bytes (mp->filename, max_filename_cols,
+                                  &filename_cols);
+  memcpy (mp->buffer, mp->filename, filename_bytes);
+  used = filename_bytes;
+  remaining = mp->buffer_size - used;
+
+  /* Append percentage and the opening bracket safely. */
+  snprintf (mp->buffer + used, remaining, " %3d%% [", percent);
+  used += strlen (mp->buffer + used);
+
+  snprintf (downloaded_text, sizeof (downloaded_text), "%s",
+            human_readable (size, 1000, 2));
+  if (mp->total_length > 0)
+    snprintf (total_text, sizeof (total_text), "%s",
+              human_readable (mp->total_length, 1000, 2));
+  else
+    strcpy (total_text, "?");
+
+  if (mp->speed_valid)
+    {
+      wgint speed_bytes = mp->speed >= (double) WGINT_MAX
+        ? WGINT_MAX : (wgint) mp->speed;
+      displayed_speed = calc_rate (speed_bytes, 1.0, &speed_units);
+      snprintf (speed_text, sizeof (speed_text), "%.*f%s",
+                displayed_speed >= 99.95 ? 0 :
+                displayed_speed >= 9.995 ? 1 : 2,
+                displayed_speed,
+                opt.report_bps ? short_units_bits[speed_units]
+                               : short_units[speed_units]);
+    }
+  else
+    snprintf (speed_text, sizeof (speed_text), "--.-%s",
+              opt.report_bps ? "Kb/s" : "KB/s");
+
+  if (mp->total_length > 0 && mp->downloaded > 0 && mp->dltime > 1.0
+      && size < mp->total_length)
+    {
+      double average_speed = (double) mp->downloaded / mp->dltime;
+      double eta = (double) (mp->total_length - size) / average_speed;
+      if (eta < INT_MAX - 1)
+        snprintf (eta_text, sizeof (eta_text), "%s",
+                  eta_to_human_short ((int) (eta + 0.5), false));
+      else
+        strcpy (eta_text, "--");
+    }
+  else if (mp->total_length > 0 && size >= mp->total_length)
+    strcpy (eta_text, "0s");
+  else
+    strcpy (eta_text, "--");
+
+  snprintf (suffix, sizeof (suffix), "] %s/%s  %s  ETA %s",
+            downloaded_text, total_text, speed_text, eta_text);
+
+  prefix_cols = filename_cols + count_cols (mp->buffer + filename_bytes);
+  bar_width = mp->width - prefix_cols - count_cols (suffix);
+  if (bar_width < 0)
+    bar_width = 0;
+
+  filled = (percent * bar_width) / 100;
+  p = mp->buffer + used;
+
+  for (i = 0; i < bar_width; i++)
+    {
+      const char *symbol;
+      size_t symbol_len;
+
+      if (mp->use_ascii)
+        symbol = (i < filled) ? "#" : " ";
+      else
+        symbol = (i < filled) ? "█" : "░";
+
+      symbol_len = strlen (symbol);
+      remaining = mp->buffer_size - (size_t) (p - mp->buffer);
+      if (symbol_len >= remaining)
+        break;
+
+      memcpy (p, symbol, symbol_len);
+      p += symbol_len;
+    }
+
+  /* Append the suffix, including its terminating NUL byte. */
+  remaining = mp->buffer_size - (size_t) (p - mp->buffer);
+  snprintf (p, remaining, "%s", suffix);
+}
+
+static void
+modern_display_image (const char *buffer)
+{
+  bool old = log_set_save_context (false);
+
+  logputs (LOG_PROGRESS, "\r\033[K");
+  logputs (LOG_PROGRESS, buffer);
+
+  log_set_save_context (old);
+}
+
+static void *
+modern_create (const char *filename, wgint initial, wgint total)
+{
+  struct modern_progress *mp = xnew0 (struct modern_progress);
+
+  if (initial > total)
+    total = initial;
+
+  mp->initial_length = initial;
+  mp->total_length = total;
+  mp->use_ascii = modern_use_ascii;
+
+  mp->filename = xmalloc (prepare_filename (NULL, filename));
+  prepare_filename (mp->filename, filename);
+
+  if (!screen_width || received_sigwinch)
+    {
+      screen_width = determine_screen_width ();
+      if (!screen_width)
+        screen_width = DEFAULT_SCREEN_WIDTH;
+      else if (screen_width < MINIMUM_SCREEN_WIDTH)
+        screen_width = MINIMUM_SCREEN_WIDTH;
+      received_sigwinch = 0;
+    }
+
+  /* Leave the final terminal column unused, as the bar backend does. */
+  mp->width = screen_width - 1;
+  mp->buffer_size = (size_t) mp->width * 4 + 100;
+  mp->buffer = xcalloc (mp->buffer_size, 1);
+
+  logputs (LOG_VERBOSE, "\n");
+  modern_create_image (mp);
+  modern_display_image (mp->buffer);
+  return mp;
+}
+
+static void
+modern_update (void *progress, wgint count, double dltime)
+{
+  struct modern_progress *mp = progress;
+  wgint available;
+
+  mp->dltime = dltime;
+  available = WGINT_MAX - mp->initial_length;
+
+  if (count > available - mp->downloaded)
+    mp->downloaded = available;
+  else
+    mp->downloaded += count;
+
+  if (mp->total_length > 0
+      && mp->downloaded + mp->initial_length > mp->total_length)
+    mp->total_length = mp->initial_length + mp->downloaded;
+
+  if (count > 0)
+    {
+      double sample_time;
+
+      /* Discard stale samples after a long pause. */
+      if (dltime - mp->last_data_time >= STALL_START_TIME)
+        {
+          mp->speed = 0;
+          mp->speed_valid = false;
+          mp->speed_sample_time = dltime;
+          mp->speed_sample_bytes = mp->downloaded;
+        }
+      else
+        {
+          sample_time = dltime - mp->speed_sample_time;
+          if (sample_time >= DLSPEED_SAMPLE_MIN)
+            {
+              wgint sample_bytes = mp->downloaded - mp->speed_sample_bytes;
+              if (sample_bytes > 0)
+                {
+                  double sample_speed = (double) sample_bytes / sample_time;
+                  if (mp->speed_valid)
+                    mp->speed = 0.65 * mp->speed + 0.35 * sample_speed;
+                  else
+                    mp->speed = sample_speed;
+                  mp->speed_valid = true;
+                }
+              mp->speed_sample_time = dltime;
+              mp->speed_sample_bytes = mp->downloaded;
+            }
+        }
+      mp->last_data_time = dltime;
+    }
+}
+
+static void
+modern_draw (void *progress)
+{
+  struct modern_progress *mp = progress;
+  bool force_screen_update = false;
+
+  if (received_sigwinch)
+    {
+      int old_width = screen_width;
+      screen_width = determine_screen_width ();
+      if (!screen_width)
+        screen_width = DEFAULT_SCREEN_WIDTH;
+      else if (screen_width < MINIMUM_SCREEN_WIDTH)
+        screen_width = MINIMUM_SCREEN_WIDTH;
+
+      if (screen_width != old_width)
+        {
+          mp->width = screen_width - 1;
+          mp->buffer_size = (size_t) mp->width * 4 + 100;
+          mp->buffer = xrealloc (mp->buffer, mp->buffer_size);
+          force_screen_update = true;
+        }
+      received_sigwinch = 0;
+    }
+
+  if (mp->dltime - mp->last_data_time >= STALL_START_TIME)
+    {
+      mp->speed = 0;
+      mp->speed_valid = false;
+      mp->speed_sample_time = mp->dltime;
+      mp->speed_sample_bytes = mp->downloaded;
+    }
+
+  if (mp->dltime - mp->last_screen_update < REFRESH_INTERVAL
+      && !force_screen_update)
+    return;
+
+  modern_create_image (mp);
+  modern_display_image (mp->buffer);
+  mp->last_screen_update = mp->dltime;
+}
+
+static void
+modern_finish (void *progress, double dltime)
+{
+  struct modern_progress *mp = progress;
+
+  mp->dltime = dltime;
+  modern_create_image (mp);
+  modern_display_image (mp->buffer);
+
+  logputs (LOG_VERBOSE, "\n");
+  logputs (LOG_PROGRESS, "\n");
+
+  xfree (mp->filename);
+  xfree (mp->buffer);
+  xfree (mp);
+}
+
+static void
+modern_set_params (const char *params)
+{
+#if (defined(HAVE_LIBSSL) || defined(HAVE_LIBSSL32)) && defined(OPENSSL_RUN_WITHTIMEOUT)
+  current_impl->interactive = false;
+#else
+  current_impl->interactive = true;
+#endif
+  modern_use_ascii = false;
+
+  while (params && *params)
+    {
+      if (!strncmp (params, "ascii", 5)
+          && (params[5] == '\0' || params[5] == ':'))
+        modern_use_ascii = true;
+      else if (!strncmp (params, "force", 5)
+               && (params[5] == '\0' || params[5] == ':'))
+        current_impl_locked = 1;
+
+      params = strchrnul (params, ':');
+      if (*params)
+        params++;
+    }
+
+  if (((opt.lfilename && opt.show_progress != 1)
+#ifdef HAVE_ISATTY
+       || !isatty (fileno (stderr))
+#endif
+       ) && !current_impl_locked)
+    {
       set_progress_implementation (FALLBACK_PROGRESS_IMPLEMENTATION);
       return;
     }

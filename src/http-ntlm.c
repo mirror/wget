@@ -322,7 +322,7 @@ mkhash(const char *password,
 #ifdef HAVE_NETTLE
     nettle_md4_init(&MD4);
     nettle_md4_update(&MD4, (unsigned) (2 * len), pw4);
-    nettle_md4_digest(&MD4, MD4_DIGEST_SIZE, ntbuffer);
+    nettle_md4_digest(&MD4, ntbuffer);
 #else
     /* create NT hashed password */
     MD4_Init(&MD4);
