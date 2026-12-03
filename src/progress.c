@@ -68,9 +68,23 @@ static void bar_draw (void *);
 static void bar_finish (void *, double);
 static void bar_set_params (const char *);
 
+/* Modern Progress Backend */
+
+static void *modern_create (const char *, wgint, wgint);
+static void modern_update (void *, wgint, double);
+static void modern_draw (void *);
+static void modern_finish (void *, double);
+static void modern_set_params (const char *);
+
+static bool modern_use_ascii;
+
+
+/* Progress implementation table. */
 static struct progress_implementation implementations[] = {
   { "dot", 0, dot_create, dot_update, dot_draw, dot_finish, dot_set_params },
-  { "bar", 1, bar_create, bar_update, bar_draw, bar_finish, bar_set_params }
+  { "bar", 1, bar_create, bar_update, bar_draw, bar_finish, bar_set_params },
+  { "modern", 1, modern_create, modern_update, modern_draw, modern_finish,
+    modern_set_params }
 };
 static struct progress_implementation *current_impl;
 static int current_impl_locked;
@@ -1402,6 +1416,244 @@ bar_set_params (const char *params)
          set_progress_implementation here, which is slightly kludgy.
          It would be nicer if we provided that function a return value
          indicating a failure of some sort.  */
+      set_progress_implementation (FALLBACK_PROGRESS_IMPLEMENTATION);
+      return;
+    }
+}
+
+struct modern_progress {
+  char *filename;
+  wgint initial_length;
+  wgint total_length;
+  wgint downloaded;
+  bool use_ascii;
+  double dltime;
+  int width;
+  size_t buffer_size;
+  char *buffer;
+  double last_screen_update;
+};
+
+static void modern_create_image (struct modern_progress *);
+static void modern_display_image (const char *);
+
+static void
+modern_create_image (struct modern_progress *mp)
+{
+  wgint size = mp->initial_length + mp->downloaded;
+  int percent = 0;
+  int filename_cols;
+  int filename_bytes;
+  int prefix_cols;
+  int max_filename_cols = mp->width / 4;
+  int bar_width;
+  int filled;
+  int i;
+  char suffix[64];
+  char *p;
+  size_t used;
+  size_t remaining;
+
+  if (mp->total_length > 0)
+    {
+      percent = (int) (100.0 * (double) size / (double) mp->total_length);
+      if (percent > 100)
+        percent = 100;
+    }
+
+  /* Keep the filename from consuming the entire terminal line. */
+  filename_bytes = cols_to_bytes (mp->filename, max_filename_cols,
+                                  &filename_cols);
+  memcpy (mp->buffer, mp->filename, filename_bytes);
+  used = filename_bytes;
+  remaining = mp->buffer_size - used;
+
+  /* Append percentage and the opening bracket safely. */
+  snprintf (mp->buffer + used, remaining, " %3d%% [", percent);
+  used += strlen (mp->buffer + used);
+
+  snprintf (suffix, sizeof (suffix), "] %lld/%lld",
+            (long long) size, (long long) mp->total_length);
+
+  prefix_cols = filename_cols + count_cols (mp->buffer + filename_bytes);
+  bar_width = mp->width - prefix_cols - count_cols (suffix);
+  if (bar_width < 0)
+    bar_width = 0;
+
+  filled = (percent * bar_width) / 100;
+  p = mp->buffer + used;
+
+  for (i = 0; i < bar_width; i++)
+    {
+      const char *symbol;
+      size_t symbol_len;
+
+      if (mp->use_ascii)
+        symbol = (i < filled) ? "#" : " ";
+      else
+        symbol = (i < filled) ? "█" : "░";
+
+      symbol_len = strlen (symbol);
+      remaining = mp->buffer_size - (size_t) (p - mp->buffer);
+      if (symbol_len >= remaining)
+        break;
+
+      memcpy (p, symbol, symbol_len);
+      p += symbol_len;
+    }
+
+  /* Append the suffix, including its terminating NUL byte. */
+  remaining = mp->buffer_size - (size_t) (p - mp->buffer);
+  snprintf (p, remaining, "%s", suffix);
+}
+
+static void
+modern_display_image (const char *buffer)
+{
+  bool old = log_set_save_context (false);
+
+  logputs (LOG_PROGRESS, "\r\033[K");
+  logputs (LOG_PROGRESS, buffer);
+
+  log_set_save_context (old);
+}
+
+static void *
+modern_create (const char *filename, wgint initial, wgint total)
+{
+  struct modern_progress *mp = xnew0 (struct modern_progress);
+
+  if (initial > total)
+    total = initial;
+
+  mp->initial_length = initial;
+  mp->total_length = total;
+  mp->use_ascii = modern_use_ascii;
+
+  mp->filename = xmalloc (prepare_filename (NULL, filename));
+  prepare_filename (mp->filename, filename);
+
+  if (!screen_width || received_sigwinch)
+    {
+      screen_width = determine_screen_width ();
+      if (!screen_width)
+        screen_width = DEFAULT_SCREEN_WIDTH;
+      else if (screen_width < MINIMUM_SCREEN_WIDTH)
+        screen_width = MINIMUM_SCREEN_WIDTH;
+      received_sigwinch = 0;
+    }
+
+  /* Leave the final terminal column unused, as the bar backend does. */
+  mp->width = screen_width - 1;
+  mp->buffer_size = (size_t) mp->width * 4 + 100;
+  mp->buffer = xcalloc (mp->buffer_size, 1);
+
+  logputs (LOG_VERBOSE, "\n");
+  modern_create_image (mp);
+  modern_display_image (mp->buffer);
+  return mp;
+}
+
+static void
+modern_update (void *progress, wgint count, double dltime)
+{
+  struct modern_progress *mp = progress;
+  wgint available;
+
+  mp->dltime = dltime;
+  available = WGINT_MAX - mp->initial_length;
+
+  if (count > available - mp->downloaded)
+    mp->downloaded = available;
+  else
+    mp->downloaded += count;
+
+  if (mp->total_length > 0
+      && mp->downloaded + mp->initial_length > mp->total_length)
+    mp->total_length = mp->initial_length + mp->downloaded;
+}
+
+static void
+modern_draw (void *progress)
+{
+  struct modern_progress *mp = progress;
+  bool force_screen_update = false;
+
+  if (received_sigwinch)
+    {
+      int old_width = screen_width;
+      screen_width = determine_screen_width ();
+      if (!screen_width)
+        screen_width = DEFAULT_SCREEN_WIDTH;
+      else if (screen_width < MINIMUM_SCREEN_WIDTH)
+        screen_width = MINIMUM_SCREEN_WIDTH;
+
+      if (screen_width != old_width)
+        {
+          mp->width = screen_width - 1;
+          mp->buffer_size = (size_t) mp->width * 4 + 100;
+          mp->buffer = xrealloc (mp->buffer, mp->buffer_size);
+          force_screen_update = true;
+        }
+      received_sigwinch = 0;
+    }
+
+  if (mp->dltime - mp->last_screen_update < REFRESH_INTERVAL
+      && !force_screen_update)
+    return;
+
+  modern_create_image (mp);
+  modern_display_image (mp->buffer);
+  mp->last_screen_update = mp->dltime;
+}
+
+static void
+modern_finish (void *progress, double dltime)
+{
+  struct modern_progress *mp = progress;
+
+  mp->dltime = dltime;
+  modern_create_image (mp);
+  modern_display_image (mp->buffer);
+
+  logputs (LOG_VERBOSE, "\n");
+  logputs (LOG_PROGRESS, "\n");
+
+  xfree (mp->filename);
+  xfree (mp->buffer);
+  xfree (mp);
+}
+
+static void
+modern_set_params (const char *params)
+{
+#if (defined(HAVE_LIBSSL) || defined(HAVE_LIBSSL32)) && defined(OPENSSL_RUN_WITHTIMEOUT)
+  current_impl->interactive = false;
+#else
+  current_impl->interactive = true;
+#endif
+  modern_use_ascii = false;
+
+  while (params && *params)
+    {
+      if (!strncmp (params, "ascii", 5)
+          && (params[5] == '\0' || params[5] == ':'))
+        modern_use_ascii = true;
+      else if (!strncmp (params, "force", 5)
+               && (params[5] == '\0' || params[5] == ':'))
+        current_impl_locked = 1;
+
+      params = strchrnul (params, ':');
+      if (*params)
+        params++;
+    }
+
+  if (((opt.lfilename && opt.show_progress != 1)
+#ifdef HAVE_ISATTY
+       || !isatty (fileno (stderr))
+#endif
+       ) && !current_impl_locked)
+    {
       set_progress_implementation (FALLBACK_PROGRESS_IMPLEMENTATION);
       return;
     }
