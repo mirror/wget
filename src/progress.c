@@ -587,6 +587,16 @@ static volatile sig_atomic_t received_sigwinch;
    This allows ETA to change approximately once per second.  */
 #define ETA_REFRESH_INTERVAL 0.99
 
+struct progress_history {
+    int pos;
+
+    double times[DLSPEED_HISTORY_SIZE];
+    wgint bytes[DLSPEED_HISTORY_SIZE];
+
+    double total_time;
+    wgint total_bytes;
+};
+
 struct bar_progress {
   char *f_download;             /* Filename of the downloaded file */
   wgint initial_length;         /* how many bytes have been downloaded
@@ -615,17 +625,7 @@ struct bar_progress {
   /* The following variables (kept in a struct for namespace reasons)
      keep track of recent download speeds.  See bar_update() for
      details.  */
-  struct bar_progress_hist {
-    int pos;
-    double times[DLSPEED_HISTORY_SIZE];
-    wgint bytes[DLSPEED_HISTORY_SIZE];
-
-    /* The sum of times and bytes respectively, maintained for
-       efficiency. */
-    double total_time;
-    wgint total_bytes;
-  } hist;
-
+  struct progress_history hist;
   double recent_start;          /* timestamp of beginning of current
                                    position. */
   wgint recent_bytes;           /* bytes downloaded so far. */
@@ -856,7 +856,7 @@ bar_finish (void *progress, double dltime)
 static void
 update_speed_ring (struct bar_progress *bp, wgint howmuch, double dltime)
 {
-  struct bar_progress_hist *hist = &bp->hist;
+  struct progress_history *hist = &bp->hist;
   double recent_age = dltime - bp->recent_start;
 
   /* Update the download count. */
@@ -1047,7 +1047,7 @@ create_image (struct bar_progress *bp, double dl_total_time, bool done)
   char *p = bp->buffer;
   wgint size = bp->initial_length + bp->count;
 
-  struct bar_progress_hist *hist = &bp->hist;
+  struct progress_history *hist = &bp->hist;
   int orig_filename_cols = count_cols (bp->f_download);
 
   int padding;
