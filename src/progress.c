@@ -96,7 +96,7 @@ valid_progress_implementation_p (const char *name)
 {
   size_t i;
   struct progress_implementation *pi = implementations;
-  char *colon = strchr (name, ':');
+  const char *colon = strchr (name, ':');
   size_t namelen = colon ? (size_t) (colon - name) : strlen (name);
 
   for (i = 0; i < countof (implementations); i++, pi++)
